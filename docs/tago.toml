@@ -1,0 +1,10 @@
+title       = "nber"
+baseURL     = "https://nber-cli.tamnd.com/"
+description = "Browse NBER economic working papers"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/nber-cli"
