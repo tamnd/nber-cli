@@ -1,62 +1,151 @@
-package nber
+package nber_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
+
+	"github.com/tamnd/nber-cli/nber"
 )
 
-func TestGet(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("User-Agent") == "" {
-			t.Error("request carried no User-Agent")
-		}
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer srv.Close()
+func newTestClient(ts *httptest.Server) *nber.Client {
+	cfg := nber.DefaultConfig()
+	cfg.BaseURL = ts.URL
+	cfg.Rate = 0
+	return nber.NewClient(cfg)
+}
 
-	c := NewClient()
-	c.Rate = 0 // no pacing in the test
-
-	body, err := c.Get(context.Background(), srv.URL)
-	if err != nil {
-		t.Fatal(err)
+func TestLatest(t *testing.T) {
+	resp := nber.APIResult{
+		TotalResults: 2,
+		Results: []nber.APIPaper{
+			{
+				Title:       "Inflation and Wages",
+				Authors:     []string{`<a href="/people/john_smith">John Smith</a>`},
+				Abstract:    "We study the relationship between inflation and wages.",
+				DisplayDate: "June 2024",
+				URL:         "/papers/w33100",
+				NID:         "12345",
+			},
+			{
+				Title:       "Trade and Growth",
+				Authors:     []string{`<a href="/people/jane_doe">Jane Doe</a>`},
+				Abstract:    "We examine how trade affects growth.",
+				DisplayDate: "May 2024",
+				URL:         "/papers/w33050",
+				NID:         "12344",
+			},
+		},
 	}
-	if string(body) != "ok" {
-		t.Errorf("body = %q, want %q", body, "ok")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Errorf("encode: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	papers, err := c.Latest(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if len(papers) != 2 {
+		t.Fatalf("got %d papers, want 2", len(papers))
+	}
+	if papers[0].Title != "Inflation and Wages" {
+		t.Errorf("title = %q, want %q", papers[0].Title, "Inflation and Wages")
+	}
+	if papers[0].Number != "w33100" {
+		t.Errorf("number = %q, want %q", papers[0].Number, "w33100")
+	}
+	if papers[0].Authors != "John Smith" {
+		t.Errorf("authors = %q, want %q", papers[0].Authors, "John Smith")
+	}
+	if papers[0].URL != ts.URL+"/papers/w33100" {
+		t.Errorf("url = %q, want contains w33100", papers[0].URL)
 	}
 }
 
-func TestGetRetriesOn503(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if hits < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+func TestSearch(t *testing.T) {
+	resp := nber.APIResult{
+		TotalResults: 1,
+		Results: []nber.APIPaper{
+			{
+				Title:       "Monetary Policy",
+				Authors:     []string{`<a href="/people/jane_doe">Jane Doe</a>`},
+				Abstract:    "Abstract about monetary policy.",
+				DisplayDate: "March 2024",
+				URL:         "/papers/w33001",
+				NID:         "11111",
+			},
+		},
+	}
+
+	var lastQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.Query().Get("q")
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Errorf("encode: %v", err)
 		}
-		_, _ = w.Write([]byte("recovered"))
 	}))
-	defer srv.Close()
+	defer ts.Close()
 
-	c := NewClient()
-	c.Rate = 0
-	c.Retries = 5
-
-	start := time.Now()
-	body, err := c.Get(context.Background(), srv.URL)
+	c := newTestClient(ts)
+	papers, err := c.Search(context.Background(), "monetary", 5)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Search: %v", err)
 	}
-	if string(body) != "recovered" {
-		t.Errorf("body = %q after retries", body)
+	if len(papers) != 1 {
+		t.Fatalf("got %d papers, want 1", len(papers))
 	}
-	if hits != 3 {
-		t.Errorf("server saw %d hits, want 3", hits)
+	if lastQuery != "monetary" {
+		t.Errorf("query = %q, want %q", lastQuery, "monetary")
 	}
-	if time.Since(start) < 500*time.Millisecond {
-		t.Error("retries did not back off")
+}
+
+func TestPaper(t *testing.T) {
+	paperHTML := `<html>
+<head>
+<meta name="citation_title" content="Did Tariffs Help?" />
+<meta name="citation_author" content="John Smith" />
+<meta name="citation_author" content="Jane Doe" />
+<meta name="citation_publication_date" content="2024/11/04" />
+</head>
+<body>
+<div class="page-header__intro-inner">
+<p>We study the impact of tariffs on manufacturing productivity in the 19th century United States using disaggregated data.</p>
+</div>
+</body>
+</html>`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(paperHTML))
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	p, err := c.Paper(context.Background(), "w33100")
+	if err != nil {
+		t.Fatalf("Paper: %v", err)
+	}
+	if p.Title != "Did Tariffs Help?" {
+		t.Errorf("title = %q", p.Title)
+	}
+	if p.Authors != "John Smith; Jane Doe" {
+		t.Errorf("authors = %q", p.Authors)
+	}
+	if p.Date != "2024-11" {
+		t.Errorf("date = %q, want %q", p.Date, "2024-11")
+	}
+	if p.Number != "w33100" {
+		t.Errorf("number = %q, want %q", p.Number, "w33100")
+	}
+	if p.Abstract == "" {
+		t.Error("abstract is empty")
 	}
 }
